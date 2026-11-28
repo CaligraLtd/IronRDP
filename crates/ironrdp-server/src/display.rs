@@ -296,6 +296,12 @@ pub trait RdpServerDisplay: Send {
         debug!(?info, "Client core data")
     }
 
+    /// Local addition, see PATCHES.md: `osMajorType` from the client's
+    /// General Capability Set. Called before [`Self::request_initial_size`].
+    fn client_platform(&mut self, platform: ironrdp_pdu::rdp::capability_sets::MajorPlatformType) {
+        debug!(?platform, "Client platform")
+    }
+
     /// Request an initial size for the display.
     ///
     /// This method should return the negotiated display size.

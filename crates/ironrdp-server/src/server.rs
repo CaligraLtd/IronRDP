@@ -1713,6 +1713,15 @@ impl RdpServer {
         let mut update_codecs = UpdateEncoderCodecs::new();
         let mut surface_flags = CmdFlags::empty();
         let mut saw_bitmap = false;
+        // Composer patch: the display learns the client's platform before
+        // its size, whatever order the client lists its capability sets in.
+        let platform = result.capabilities.iter().find_map(|c| match c {
+            CapabilitySet::General(general) => Some(general.major_platform_type),
+            _ => None,
+        });
+        if let Some(platform) = platform {
+            self.display.lock().await.client_platform(platform);
+        }
         for c in result.capabilities {
             match c {
                 CapabilitySet::General(c) => {
