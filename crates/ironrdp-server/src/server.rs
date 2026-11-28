@@ -533,6 +533,27 @@ pub enum ServerEvent {
     Egfx(EgfxServerMessage),
     /// Trigger an RTT measurement probe (requires auto-detect enabled).
     AutoDetectRttRequest,
+    /// Local addition, see PATCHES.md: tell the client why and end its
+    /// connection.
+    Disconnect(DisconnectReason),
+}
+
+/// Why the server ends a connection it was serving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisconnectReason {
+    /// The session will not have this client: `ERRINFO_SERVER_DENIED_CONNECTION`.
+    Denied,
+    /// Someone else has the session now: `ERRINFO_DISCONNECTED_BY_OTHERCONNECTION`.
+    TakenOver,
+}
+
+impl DisconnectReason {
+    fn code(self) -> ProtocolIndependentCode {
+        match self {
+            Self::Denied => ProtocolIndependentCode::ServerDeniedConnection,
+            Self::TakenOver => ProtocolIndependentCode::DisconnectedByOtherconnection,
+        }
+    }
 }
 
 pub trait ServerEventSender {
@@ -1146,6 +1167,7 @@ impl RdpServer {
         &mut self,
         events: &mut Vec<ServerEvent>,
         writer: &mut impl FramedWrite,
+        io_channel_id: u16,
         user_channel_id: u16,
         message_channel_id: Option<u16>,
     ) -> Result<RunState> {
@@ -1170,6 +1192,11 @@ impl RdpServer {
             match event {
                 ServerEvent::Quit(reason) => {
                     debug!("Got quit event: {reason}");
+                    return Ok(RunState::Disconnect);
+                }
+                ServerEvent::Disconnect(reason) => {
+                    debug!(?reason, "Ending the connection");
+                    send_error_info(io_channel_id, user_channel_id, writer, reason.code()).await?;
                     return Ok(RunState::Disconnect);
                 }
                 ServerEvent::GetLocalAddr(tx) => {
@@ -1392,7 +1419,13 @@ impl RdpServer {
                 }
                 let mut this = this.lock().await;
                 match this
-                    .dispatch_server_events(&mut events, &mut event_writer, user_channel_id, message_channel_id)
+                    .dispatch_server_events(
+                        &mut events,
+                        &mut event_writer,
+                        io_channel_id,
+                        user_channel_id,
+                        message_channel_id,
+                    )
                     .await?
                 {
                     RunState::Continue => continue,
@@ -1971,9 +2004,23 @@ async fn send_access_denied(
     user_channel_id: u16,
     writer: &mut impl FramedWrite,
 ) -> Result<(), anyhow::Error> {
-    let info = ServerSetErrorInfoPdu(ErrorInfo::ProtocolIndependentCode(
+    send_error_info(
+        io_channel_id,
+        user_channel_id,
+        writer,
         ProtocolIndependentCode::ServerDeniedConnection,
-    ));
+    )
+    .await
+}
+
+/// Send a `ServerSetErrorInfoPdu` with `code`.
+async fn send_error_info(
+    io_channel_id: u16,
+    user_channel_id: u16,
+    writer: &mut impl FramedWrite,
+    code: ProtocolIndependentCode,
+) -> Result<(), anyhow::Error> {
+    let info = ServerSetErrorInfoPdu(ErrorInfo::ProtocolIndependentCode(code));
     // Local change, see PATCHES.md: a Set Error Info PDU is a Share Data
     // PDU. Upstream sends its four bytes with no Share Control and Share
     // Data header, which a client cannot parse.
