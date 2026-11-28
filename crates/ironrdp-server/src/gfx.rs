@@ -67,6 +67,7 @@ impl DvcProcessor for GfxDvcBridge {
     }
 
     fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
+        crate::stage::report("egfx channel open");
         self.inner
             .lock()
             .expect("GfxServerHandle mutex poisoned")

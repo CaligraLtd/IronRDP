@@ -829,6 +829,7 @@ impl RdpServer {
         let res = ironrdp_acceptor::accept_begin(framed, &mut acceptor)
             .await
             .context("accept_begin failed")?;
+        crate::stage::report("x224 negotiated");
 
         match res {
             // The only thing that varies between the two modes is who performs
@@ -847,6 +848,7 @@ impl RdpServer {
                             return Ok(());
                         }
                     };
+                    crate::stage::report("tls handshake done");
                     let tapped = FirstPduTap::new(accept, Arc::clone(&self.first_client_pdu));
                     self.finalize_after_upgrade(TokioFramed::new(tapped), acceptor, "TLS connection")
                         .await?;
@@ -1211,6 +1213,7 @@ impl RdpServer {
                             .context("DRDYNVC channel not found")?;
                         let data = server_encode_svc_messages(messages, drdynvc_channel_id, user_channel_id)?;
                         writer.write_all(&data).await?;
+                        crate::stage::report("egfx messages written");
                     }
                 },
                 ServerEvent::AutoDetectRttRequest => {
@@ -1244,6 +1247,7 @@ impl RdpServer {
         W: FramedWrite,
     {
         debug!("Starting client loop");
+        crate::stage::report("client loop started");
         let mut display_updates = self.display.lock().await.updates().await?;
         let mut writer = SharedWriter::new(writer);
         let mut display_writer = writer.clone();
@@ -1279,7 +1283,13 @@ impl RdpServer {
             loop {
                 match display_updates.next_update().await {
                     Ok(Some(update)) => {
-                        match Self::dispatch_display_update(
+                        crate::stage::report(match &update {
+                            DisplayUpdate::Resize(_) => "display resize sent",
+                            DisplayUpdate::Bitmap(_) => "bitmap update begins",
+                            _ => "pointer update begins",
+                        });
+                        let was_bitmap = matches!(update, DisplayUpdate::Bitmap(_));
+                        let dispatched = Self::dispatch_display_update(
                             update,
                             &mut display_writer,
                             user_channel_id,
@@ -1287,8 +1297,11 @@ impl RdpServer {
                             &mut buffer,
                             encoder,
                         )
-                        .await?
-                        {
+                        .await?;
+                        if was_bitmap {
+                            crate::stage::report("bitmap update written");
+                        }
+                        match dispatched {
                             (RunState::Continue, enc) => {
                                 encoder = enc;
                                 continue;
@@ -1360,7 +1373,10 @@ impl RdpServer {
         // closing, matching the acceptor's exact-match denial path.
         if let Some(validator) = self.credential_validator.clone() {
             if let Some(creds) = &result.credentials {
-                match validator.validate(creds).await {
+                crate::stage::report("credentials received");
+                let decision = validator.validate(creds).await;
+                crate::stage::report("credentials checked");
+                match decision {
                     Ok(CredentialDecision::Accept) => {
                         debug!("Credential validation accepted");
                     }
@@ -1403,6 +1419,7 @@ impl RdpServer {
                 let response = server_encode_svc_messages(svc_responses, channel_id, result.user_channel_id)?;
                 writer.write_all(&response).await?;
             }
+            crate::stage::report("static channels started");
         }
 
         let mut update_codecs = UpdateEncoderCodecs::new();
@@ -1755,7 +1772,7 @@ impl RdpServer {
         S: AsyncRead + AsyncWrite + Sync + Send + Unpin,
     {
         loop {
-            let (new_framed, result) = ironrdp_acceptor::accept_finalize(framed, &mut acceptor)
+            let (new_framed, result) = accept_finalize_reporting(framed, &mut acceptor)
                 .await
                 .context("failed to accept client during finalize")?;
 
@@ -1792,6 +1809,8 @@ impl RdpServer {
     }
 }
 
+/// `ironrdp_acceptor::accept_finalize`, reporting each acceptor state as the
+/// sequence enters it.
 /// Composer patch: a button PDU carries the pointer position
 /// (MS-RDPBCGR 2.2.8.1.1.3.1.1.3) and clients send the press before any
 /// pending motion, so deliver that position first. Slow-path and fast-path
@@ -1812,6 +1831,30 @@ fn deliver_mouse_with_position(
         });
     }
     handler.mouse(mouse.into());
+}
+
+async fn accept_finalize_reporting<S>(
+    mut framed: Framed<S>,
+    acceptor: &mut Acceptor,
+) -> ironrdp_connector::ConnectorResult<(Framed<S>, AcceptorResult)>
+where
+    S: FramedRead + FramedWrite,
+{
+    use ironrdp_connector::Sequence as _;
+
+    let mut buf = ironrdp_core::WriteBuf::new();
+    let mut reported = "";
+    loop {
+        let state = acceptor.state().name();
+        if state != reported {
+            reported = state;
+            crate::stage::report(state);
+        }
+        if let Some(result) = acceptor.get_result() {
+            return Ok((framed, result));
+        }
+        ironrdp_async::single_sequence_step(&mut framed, acceptor, &mut buf).await?;
+    }
 }
 
 /// Encode a server-initiated Auto-Detect Request PDU for the MCS message channel.

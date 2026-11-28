@@ -21,6 +21,7 @@ mod handler;
 mod helper;
 mod server;
 mod sound;
+mod stage;
 
 pub use client_core::{ClientCoreInfo, ClientScaleFactors, FirstPdu};
 pub use clipboard::CliprdrServerFactory;
@@ -39,6 +40,7 @@ pub use server::{
     ExactMatchCredentialValidator, PostConnectionAction, RdpServer, RdpServerOptions, RdpServerSecurity, ServerEvent,
     ServerEventSender, TransportTls,
 };
+pub use stage::set_connection_stage_hook;
 pub use sound::{RdpsndServerHandler, RdpsndServerMessage, SoundServerFactory};
 
 #[cfg(feature = "__bench")]
