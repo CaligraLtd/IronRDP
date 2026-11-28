@@ -11,8 +11,8 @@ use ironrdp_async::Framed;
 use ironrdp_cliprdr::CliprdrServer;
 use ironrdp_cliprdr::backend::ClipboardMessage;
 use ironrdp_core::{decode, encode_vec, impl_as_any};
-use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
-use ironrdp_displaycontrol::server::{DisplayControlHandler, DisplayControlServer};
+use ironrdp_displaycontrol::pdu::{DisplayControlCapabilities, DisplayControlMonitorLayout, DisplayControlPdu};
+use ironrdp_displaycontrol::server::DisplayControlHandler;
 use ironrdp_dvc as dvc;
 use ironrdp_pdu::input::InputEventPdu;
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent};
@@ -357,6 +357,43 @@ impl DisplayControlHandler for DisplayControlBackend {
     }
 }
 
+/// The Display Control channel, advertising the display's own largest
+/// monitor. `ironrdp_displaycontrol::server::DisplayControlServer` always
+/// advertises 3840x2400.
+struct DisplayControlChannel {
+    backend: DisplayControlBackend,
+    max_monitor: (u32, u32),
+}
+
+impl_as_any!(DisplayControlChannel);
+
+impl dvc::DvcProcessor for DisplayControlChannel {
+    fn channel_name(&self) -> &str {
+        ironrdp_displaycontrol::CHANNEL_NAME
+    }
+
+    fn start(&mut self, _channel_id: u32) -> PduResult<Vec<dvc::DvcMessage>> {
+        let (width, height) = self.max_monitor;
+        let pdu: DisplayControlPdu = DisplayControlCapabilities::new(1, width, height)
+            .map_err(|e| decode_err!(e))?
+            .into();
+
+        Ok(vec![Box::new(pdu)])
+    }
+
+    fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<dvc::DvcMessage>> {
+        match decode(payload).map_err(|e| decode_err!(e))? {
+            DisplayControlPdu::MonitorLayout(layout) => self.backend.monitor_layout(layout),
+            DisplayControlPdu::Caps(caps) => {
+                debug!(?caps);
+            }
+        }
+        Ok(Vec::new())
+    }
+}
+
+impl dvc::DvcServerProcessor for DisplayControlChannel {}
+
 /// Selects who performs the TLS handshake for a connection accepted via
 /// [`RdpServer::run_connection_with`].
 #[derive(Debug, Clone, Copy)]
@@ -679,7 +716,7 @@ impl RdpServer {
         self.gfx_handle.as_ref()
     }
 
-    fn attach_channels(&mut self, acceptor: &mut Acceptor) {
+    fn attach_channels(&mut self, acceptor: &mut Acceptor, max_monitor: (u32, u32)) {
         if let Some(cliprdr_factory) = self.cliprdr_factory.as_deref() {
             let backend = cliprdr_factory.build_cliprdr_backend();
 
@@ -699,7 +736,10 @@ impl RdpServer {
             .with_dynamic_channel(AInputHandler {
                 handler: Arc::clone(&self.handler),
             })
-            .with_dynamic_channel(DisplayControlServer::new(Box::new(dcs_backend)));
+            .with_dynamic_channel(DisplayControlChannel {
+                backend: dcs_backend,
+                max_monitor,
+            });
 
         let dvc = {
             let echo_handle = self.echo_handle.clone();
@@ -826,12 +866,15 @@ impl RdpServer {
 
         let framed = TokioFramed::new(stream);
 
-        let size = self.display.lock().await.size().await;
+        let (size, max_monitor) = {
+            let mut display = self.display.lock().await;
+            (display.size().await, display.max_monitor_size())
+        };
         let capabilities = capabilities::capabilities(&self.opts, size);
         let mut acceptor = Acceptor::new(self.opts.security.flag(), size, capabilities, self.creds.clone());
         acceptor.set_honor_client_desktop_size(self.opts.honor_client_desktop_size);
 
-        self.attach_channels(&mut acceptor);
+        self.attach_channels(&mut acceptor, max_monitor);
 
         let res = ironrdp_acceptor::accept_begin(framed, &mut acceptor)
             .await

@@ -311,6 +311,13 @@ pub trait RdpServerDisplay: Send {
     fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
         debug!(?layout, "Requesting layout")
     }
+
+    /// The largest monitor a client may ask for through the Display Control
+    /// channel, as the two factors of MS-RDPEDISP 2.2.2.1 (at most 16384
+    /// each). The default is what upstream advertises.
+    fn max_monitor_size(&self) -> (u32, u32) {
+        (3840, 2400)
+    }
 }
 
 #[cfg(test)]
