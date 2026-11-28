@@ -57,7 +57,14 @@ impl UpdateFragmenter {
 
     fn encode_next(&mut self, dst: &mut [u8]) -> Option<(usize, usize)> {
         match self.data.len() - self.position {
-            0 => None,
+            0 => {
+                if self.index == 0 {
+                    self.encode_fastpath(Fragmentation::Single, &[], dst)
+                        .map(|written| (0, written))
+                } else {
+                    None
+                }
+            }
 
             1..=MAX_FASTPATH_UPDATE_SIZE => {
                 let frag = if self.index > 0 {
@@ -189,5 +196,25 @@ mod tests {
         assert_eq!(update.data.len(), 10);
 
         assert!(fragmenter.next(&mut buffer).is_none());
+    }
+
+    #[test]
+    fn test_empty_pointer_updates_emit_single_pdu() {
+        for code in [UpdateCode::HiddenPointer, UpdateCode::DefaultPointer] {
+            let mut fragmenter = UpdateFragmenter::new(code, Vec::new());
+            let mut buffer = vec![0; 64];
+            let written = fragmenter
+                .next(&mut buffer)
+                .expect("empty fast-path pointer update must emit one PDU");
+            assert!(written > 0);
+            assert!(fragmenter.next(&mut buffer).is_none());
+
+            let mut cursor = ReadCursor::new(&buffer[..written]);
+            let _header: FastPathHeader = decode_cursor(&mut cursor).unwrap();
+            let update: FastPathUpdatePdu<'_> = decode_cursor(&mut cursor).unwrap();
+            assert_eq!(update.fragmentation, Fragmentation::Single);
+            assert_eq!(update.update_code, code);
+            assert!(update.data.is_empty());
+        }
     }
 }
