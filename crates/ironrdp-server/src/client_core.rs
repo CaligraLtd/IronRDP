@@ -1,4 +1,4 @@
-//! Local addition, see PATCHES.md: what a client says in its GCC Client
+//! What a client says in its GCC Client
 //! Core Data about its desktop scale and the graphics pipeline.
 //!
 //! `ironrdp-acceptor` 0.10 decodes the MCS Connect Initial PDU and keeps the

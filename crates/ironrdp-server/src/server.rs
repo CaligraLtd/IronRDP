@@ -300,7 +300,7 @@ impl RdpServerSecurity {
     }
 }
 
-/// Composer patch: one task delivers the channel's events, in the order
+/// One task delivers the channel's events, in the order
 /// they arrived, and none once the channel is gone. Upstream spawned a
 /// blocking task per event, which could run them out of order or after the
 /// client had disconnected. Bounded so a flooding client cannot grow the
@@ -664,13 +664,13 @@ pub struct RdpServer {
     /// chews through the backlog.
     display_suppressed: Arc<AtomicBool>,
 
-    /// Local addition, see PATCHES.md: a copy of the first packet the
+    /// A copy of the first packet the
     /// client sent after the security upgrade, which is its MCS Connect
     /// Initial PDU. The acceptor does not hand out the client core data in
     /// it.
     first_client_pdu: SharedFirstPdu,
 
-    /// Local addition, see PATCHES.md: why this connection's login was
+    /// Why this connection's login was
     /// denied. Set where the denial is sent, and returned as the
     /// connection's error once the stream has been shut down.
     login_denied: Option<&'static str>,
@@ -696,7 +696,7 @@ pub enum ServerEvent {
     Egfx(EgfxServerMessage),
     /// Trigger an RTT measurement probe (requires auto-detect enabled).
     AutoDetectRttRequest,
-    /// Local addition, see PATCHES.md: tell the client why and end its
+    /// Tell the client why and end its
     /// connection.
     Disconnect(DisconnectReason),
 }
@@ -1663,7 +1663,7 @@ impl RdpServer {
                     Ok(CredentialDecision::Accept) => {
                         debug!("Credential validation accepted");
                     }
-                    // Local change, see PATCHES.md: end the connection
+                    // End the connection
                     // through the ordinary disconnect, which shuts the
                     // stream down, where upstream bails out and drops it.
                     Ok(CredentialDecision::Reject) => {
@@ -1713,7 +1713,7 @@ impl RdpServer {
         let mut update_codecs = UpdateEncoderCodecs::new();
         let mut surface_flags = CmdFlags::empty();
         let mut saw_bitmap = false;
-        // Composer patch: the display learns the client's platform before
+        // The display learns the client's platform before
         // its size, whatever order the client lists its capability sets in.
         let platform = result.capabilities.iter().find_map(|c| match c {
             CapabilitySet::General(general) => Some(general.major_platform_type),
@@ -1731,7 +1731,7 @@ impl RdpServer {
                     }
                 }
                 CapabilitySet::Bitmap(b) => {
-                    // Composer patch: a client that cannot be resized still
+                    // A client that cannot be resized still
                     // tells the display its size, and the display serves that
                     // size from the first frame.
                     if !b.desktop_resize_flag {
@@ -1885,7 +1885,7 @@ impl RdpServer {
                 }
 
                 FastPathInputEvent::MouseEvent(mouse) => {
-                    // Composer patch: as in `handle_input_event`.
+                    // As in `handle_input_event`.
                     deliver_mouse_with_position(&mut **handler, mouse);
                 }
 
@@ -2054,7 +2054,7 @@ impl RdpServer {
                 }
 
                 ironrdp_pdu::input::InputEvent::MouseX(mouse) => {
-                    // Composer patch: same as above for the extended buttons.
+                    // Same as above for the extended buttons.
                     handler.mouse(crate::handler::MouseEvent::Move {
                         x: mouse.x_position,
                         y: mouse.y_position,
@@ -2113,9 +2113,7 @@ impl RdpServer {
     }
 }
 
-/// `ironrdp_acceptor::accept_finalize`, reporting each acceptor state as the
-/// sequence enters it.
-/// Composer patch: a button PDU carries the pointer position
+/// A button PDU carries the pointer position
 /// (MS-RDPBCGR 2.2.8.1.1.3.1.1.3) and clients send the press before any
 /// pending motion, so deliver that position first. Slow-path and fast-path
 /// input both come through here.
@@ -2137,12 +2135,14 @@ fn deliver_mouse_with_position(
     handler.mouse(mouse.into());
 }
 
-/// Composer patch: the most PDUs the acceptor reads before it has a result.
+/// The most PDUs the acceptor reads before it has a result.
 /// The acceptor keeps every input PDU a client sends during finalization,
 /// before the credential validator has run; a connection that sends more
 /// than a real client's handful is ended rather than buffered.
 const MAX_ACCEPTOR_STEPS: usize = 256;
 
+/// `ironrdp_acceptor::accept_finalize`, reporting each acceptor state as the
+/// sequence enters it.
 async fn accept_finalize_reporting<S>(
     mut framed: Framed<S>,
     acceptor: &mut Acceptor,
@@ -2244,7 +2244,7 @@ async fn send_error_info(
     code: ProtocolIndependentCode,
 ) -> Result<(), anyhow::Error> {
     let info = ServerSetErrorInfoPdu(ErrorInfo::ProtocolIndependentCode(code));
-    // Local change, see PATCHES.md: a Set Error Info PDU is a Share Data
+    // A Set Error Info PDU is a Share Data
     // PDU. Upstream sends its four bytes with no Share Control and Share
     // Data header, which a client cannot parse.
     let pdu = rdp::headers::ShareControlHeader {

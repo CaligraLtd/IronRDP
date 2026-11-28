@@ -1,4 +1,4 @@
-//! Composer addition (see PATCHES.md): reports how far a connection has got,
+//! Reports how far a connection has got,
 //! so the embedder can time the connection sequence.
 
 use std::sync::OnceLock;

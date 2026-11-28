@@ -289,14 +289,14 @@ pub trait RdpServerDisplay: Send {
     /// This method should return the current size of the display.
     async fn size(&mut self) -> DesktopSize;
 
-    /// Local addition, see PATCHES.md: what the client sent in its GCC
+    /// What the client sent in its GCC
     /// Client Core Data. Called before [`Self::request_initial_size`], on a
     /// connection whose first packet the server could read.
     fn client_core_info(&mut self, info: crate::ClientCoreInfo) {
         debug!(?info, "Client core data")
     }
 
-    /// Local addition, see PATCHES.md: `osMajorType` from the client's
+    /// `osMajorType` from the client's
     /// General Capability Set. Called before [`Self::request_initial_size`].
     fn client_platform(&mut self, platform: ironrdp_pdu::rdp::capability_sets::MajorPlatformType) {
         debug!(?platform, "Client platform")
