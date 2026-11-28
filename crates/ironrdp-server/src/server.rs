@@ -309,6 +309,17 @@ impl RdpServerSecurity {
 /// button releases.
 const ORDERED_DELIVERY_CAPACITY: usize = 256;
 
+fn decrement_pending_waves(counter: &std::sync::atomic::AtomicUsize, amount: usize) {
+    let mut count = counter.load(Ordering::Acquire);
+    while count > 0 {
+        let next = count.saturating_sub(amount);
+        match counter.compare_exchange_weak(count, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(current) => count = current,
+        }
+    }
+}
+
 struct OrderedDeliveryQueue<T> {
     items: std::sync::Mutex<std::collections::VecDeque<T>>,
     notify: tokio::sync::Notify,
@@ -627,6 +638,7 @@ pub struct RdpServer {
     display: Arc<Mutex<Box<dyn RdpServerDisplay>>>,
     static_channels: StaticChannelSet,
     sound_factory: Option<Box<dyn SoundServerFactory>>,
+    rdpsnd_pending_waves: Arc<std::sync::atomic::AtomicUsize>,
     cliprdr_factory: Option<Box<dyn CliprdrServerFactory>>,
     echo_handle: EchoServerHandle,
     #[cfg(feature = "egfx")]
@@ -744,8 +756,10 @@ impl RdpServer {
         if let Some(cliprdr) = cliprdr_factory.as_mut() {
             cliprdr.set_sender(ev_sender.clone());
         }
+        let rdpsnd_pending_waves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         if let Some(snd) = sound_factory.as_mut() {
             snd.set_sender(ev_sender.clone());
+            snd.set_pending_waves(Arc::clone(&rdpsnd_pending_waves));
         }
         #[cfg(feature = "egfx")]
         if let Some(gfx) = gfx_factory.as_mut() {
@@ -757,6 +771,7 @@ impl RdpServer {
             display: Arc::new(Mutex::new(display)),
             static_channels: StaticChannelSet::new(),
             sound_factory,
+            rdpsnd_pending_waves,
             cliprdr_factory,
             echo_handle: EchoServerHandle::new(ev_sender.clone()),
             #[cfg(feature = "egfx")]
@@ -1191,6 +1206,10 @@ impl RdpServer {
                         ServerEvent::SetCredentials(creds) => {
                             self.set_credentials(Some(creds));
                         }
+                        ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(..)) => {
+                            decrement_pending_waves(&self.rdpsnd_pending_waves, 1);
+                            debug!("Dropping wave received with no active client");
+                        }
                         ev => {
                             debug!("Unexpected event {:?}", ev);
                         }
@@ -1317,7 +1336,7 @@ impl RdpServer {
 
     async fn dispatch_server_events(
         &mut self,
-        events: &mut Vec<ServerEvent>,
+        events: &mut std::collections::VecDeque<ServerEvent>,
         writer: &mut impl FramedWrite,
         io_channel_id: u16,
         user_channel_id: u16,
@@ -1339,7 +1358,7 @@ impl RdpServer {
             .filter(|e| matches!(e, ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(..))))
             .count();
         let mut wave_skip = wave_total.saturating_sub(WAVE_KEEP);
-        for event in events.drain(..) {
+        while let Some(event) = events.pop_front() {
             trace!(?event, "Dispatching");
             match event {
                 ServerEvent::Quit(reason) => {
@@ -1358,6 +1377,9 @@ impl RdpServer {
                     self.set_credentials(Some(creds));
                 }
                 ServerEvent::Rdpsnd(s) => {
+                    if matches!(s, RdpsndServerMessage::Wave(..)) {
+                        decrement_pending_waves(&self.rdpsnd_pending_waves, 1);
+                    }
                     let Some(rdpsnd) = self.get_svc_processor::<RdpsndServer>() else {
                         warn!("No rdpsnd channel, dropping event");
                         continue;
@@ -1488,6 +1510,7 @@ impl RdpServer {
         let mut display_writer = writer.clone();
         let mut event_writer = writer.clone();
         let ev_receiver = Arc::clone(&self.ev_receiver);
+        let pending_waves = Arc::clone(&self.rdpsnd_pending_waves);
         let s = Rc::new(Mutex::new(self));
 
         let this = Rc::clone(&s);
@@ -1559,20 +1582,39 @@ impl RdpServer {
         let this = Rc::clone(&s);
         let mut ev_receiver = ev_receiver.lock().await;
         let dispatch_events = async move {
-            let mut events = Vec::with_capacity(100);
+            struct EventBatch {
+                events: std::collections::VecDeque<ServerEvent>,
+                pending_waves: Arc<std::sync::atomic::AtomicUsize>,
+            }
+            impl Drop for EventBatch {
+                fn drop(&mut self) {
+                    let remaining = self
+                        .events
+                        .iter()
+                        .filter(|e| matches!(e, ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(..))))
+                        .count();
+                    if remaining > 0 {
+                        decrement_pending_waves(&self.pending_waves, remaining);
+                    }
+                }
+            }
+            let mut batch = EventBatch {
+                events: std::collections::VecDeque::with_capacity(100),
+                pending_waves,
+            };
             loop {
-                let nevents = ev_receiver.recv_many(&mut events, 100).await;
-                if nevents == 0 {
+                let Some(first) = ev_receiver.recv().await else {
                     debug!("No sever events.. stopping");
                     break Ok(RunState::Disconnect);
-                }
+                };
+                batch.events.push_back(first);
                 while let Ok(ev) = ev_receiver.try_recv() {
-                    events.push(ev);
+                    batch.events.push_back(ev);
                 }
                 let mut this = this.lock().await;
                 match this
                     .dispatch_server_events(
-                        &mut events,
+                        &mut batch.events,
                         &mut event_writer,
                         io_channel_id,
                         user_channel_id,
