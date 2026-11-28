@@ -121,6 +121,12 @@ impl fmt::Debug for UpdateEncoder {
     }
 }
 
+/// The size of a pointer's AND mask: one bit a pixel, each row padded to a
+/// whole number of 16-bit words ([MS-RDPBCGR] 2.2.9.1.1.4.4).
+fn and_mask_len(width: u16, height: u16) -> usize {
+    usize::from(width).div_ceil(16) * 2 * usize::from(height)
+}
+
 impl UpdateEncoder {
     #[cfg_attr(feature = "__bench", visibility::make(pub))]
     pub(crate) fn new(
@@ -184,6 +190,7 @@ impl UpdateEncoder {
 
     fn rgba_pointer(ptr: RGBAPointer) -> Result<UpdateFragmenter> {
         let xor_mask = ptr.data;
+        let and_mask = vec![0; and_mask_len(ptr.width, ptr.height)];
 
         let hot_spot = Point16 {
             x: ptr.hot_x,
@@ -195,7 +202,7 @@ impl UpdateEncoder {
             width: ptr.width,
             height: ptr.height,
             xor_mask: &xor_mask,
-            and_mask: &[],
+            and_mask: &and_mask,
         };
         let ptr = PointerAttribute {
             xor_bpp: 32,
