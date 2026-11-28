@@ -1670,6 +1670,7 @@ impl RdpServer {
 
         let mut update_codecs = UpdateEncoderCodecs::new();
         let mut surface_flags = CmdFlags::empty();
+        let mut saw_bitmap = false;
         for c in result.capabilities {
             match c {
                 CapabilitySet::General(c) => {
@@ -1679,10 +1680,13 @@ impl RdpServer {
                     }
                 }
                 CapabilitySet::Bitmap(b) => {
+                    // Composer patch: a client that cannot be resized still
+                    // tells the display its size, and the display serves that
+                    // size from the first frame.
                     if !b.desktop_resize_flag {
                         debug!("Desktop resize is not supported by the client");
-                        continue;
                     }
+                    saw_bitmap = true;
 
                     let client_size = DesktopSize {
                         width: b.desktop_width,
@@ -1759,6 +1763,9 @@ impl RdpServer {
                 }
                 _ => {}
             }
+        }
+        if !saw_bitmap {
+            bail!("the client sent no bitmap capability set");
         }
 
         let desktop_size = self.display.lock().await.size().await;
