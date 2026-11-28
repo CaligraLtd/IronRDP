@@ -9,6 +9,7 @@ mod macros;
 pub mod autodetect;
 mod builder;
 mod capabilities;
+mod client_core;
 mod clipboard;
 mod display;
 mod echo;
@@ -21,6 +22,7 @@ mod helper;
 mod server;
 mod sound;
 
+pub use client_core::{ClientCoreInfo, ClientScaleFactors, FirstPdu};
 pub use clipboard::CliprdrServerFactory;
 pub use display::{
     BitmapUpdate, ColorPointer, DesktopSize, DisplayUpdate, Framebuffer, PixelFormat, RGBAPointer, RdpServerDisplay,

@@ -289,6 +289,13 @@ pub trait RdpServerDisplay: Send {
     /// This method should return the current size of the display.
     async fn size(&mut self) -> DesktopSize;
 
+    /// Local addition, see PATCHES.md: what the client sent in its GCC
+    /// Client Core Data. Called before [`Self::request_initial_size`], on a
+    /// connection whose first packet the server could read.
+    fn client_core_info(&mut self, info: crate::ClientCoreInfo) {
+        debug!(?info, "Client core data")
+    }
+
     /// Request an initial size for the display.
     ///
     /// This method should return the negotiated display size.

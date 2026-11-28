@@ -35,6 +35,7 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, trace, warn};
 
 use crate::autodetect::{AutoDetectManager, RttSnapshot};
+use crate::client_core::{FirstPduTap, SharedFirstPdu};
 use crate::clipboard::CliprdrServerFactory;
 use crate::display::{DisplayUpdate, RdpServerDisplay};
 use crate::echo::{EchoDvcBridge, EchoServerHandle, EchoServerMessage, build_echo_request};
@@ -463,6 +464,12 @@ pub struct RdpServer {
     /// chews through the backlog.
     display_suppressed: Arc<AtomicBool>,
 
+    /// Local addition, see PATCHES.md: a copy of the first packet the
+    /// client sent after the security upgrade, which is its MCS Connect
+    /// Initial PDU. The acceptor does not hand out the client core data in
+    /// it.
+    first_client_pdu: SharedFirstPdu,
+
     /// Latest NetworkAutoDetect round-trip time in milliseconds, or `u32::MAX`
     /// until the first measurement (and while auto-detect is disabled). Updated
     /// on each RTT Measure Response when auto-detect is enabled (see
@@ -550,6 +557,7 @@ impl RdpServer {
             autodetect: None,
             connection_handler,
             display_suppressed: display_suppressed.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
+            first_client_pdu: SharedFirstPdu::default(),
             autodetect_rtt: {
                 // Reset to the sentinel: an injected handle must not expose a stale value before the first measurement.
                 let handle = autodetect_rtt.unwrap_or_else(|| Arc::new(AtomicU32::new(u32::MAX)));
@@ -807,6 +815,7 @@ impl RdpServer {
         // here also covers backends that share an externally-created Arc via
         // `set_display_suppressed_handle()`.
         self.display_suppressed.store(false, Ordering::Relaxed);
+        self.first_client_pdu = SharedFirstPdu::default();
 
         let framed = TokioFramed::new(stream);
 
@@ -838,14 +847,16 @@ impl RdpServer {
                             return Ok(());
                         }
                     };
-                    self.finalize_after_upgrade(TokioFramed::new(accept), acceptor, "TLS connection")
+                    let tapped = FirstPduTap::new(accept, Arc::clone(&self.first_client_pdu));
+                    self.finalize_after_upgrade(TokioFramed::new(tapped), acceptor, "TLS connection")
                         .await?;
                 }
                 TransportTls::AlreadyDone => {
                     // The stream is already past TLS (terminated at a lower
                     // layer, e.g. a WSS terminator); do NOT call
                     // tls_acceptor.accept on it.
-                    self.finalize_after_upgrade(TokioFramed::new(stream), acceptor, "TLS-offloaded stream")
+                    let tapped = FirstPduTap::new(stream, Arc::clone(&self.first_client_pdu));
+                    self.finalize_after_upgrade(TokioFramed::new(tapped), acceptor, "TLS-offloaded stream")
                         .await?;
                 }
             },
@@ -1414,6 +1425,14 @@ impl RdpServer {
                         width: b.desktop_width,
                         height: b.desktop_height,
                     };
+                    let core_info = self
+                        .first_client_pdu
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .core_info();
+                    if let Some(info) = core_info {
+                        self.display.lock().await.client_core_info(info);
+                    }
                     let display_size = self.display.lock().await.request_initial_size(client_size).await;
 
                     // It's problematic when the client didn't resize, as we send bitmap updates that don't fit.
