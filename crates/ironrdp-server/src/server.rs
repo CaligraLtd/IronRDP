@@ -30,7 +30,6 @@ use rdpsnd::server::{RdpsndServer, RdpsndServerMessage};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpSocket;
 use tokio::sync::{Mutex, mpsc, oneshot};
-use tokio::task;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, trace, warn};
 
@@ -301,8 +300,123 @@ impl RdpServerSecurity {
     }
 }
 
+/// Composer patch: one task delivers the channel's events, in the order
+/// they arrived, and none once the channel is gone. Upstream spawned a
+/// blocking task per event, which could run them out of order or after the
+/// client had disconnected. Bounded so a flooding client cannot grow the
+/// queue without limit, evicting the oldest droppable event (such as pointer
+/// motion or superseded layouts) before dropping state transitions like
+/// button releases.
+const ORDERED_DELIVERY_CAPACITY: usize = 256;
+
+struct OrderedDeliveryQueue<T> {
+    items: std::sync::Mutex<std::collections::VecDeque<T>>,
+    notify: tokio::sync::Notify,
+    closed: AtomicBool,
+}
+
+impl<T> OrderedDeliveryQueue<T> {
+    fn new() -> Self {
+        Self {
+            items: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            notify: tokio::sync::Notify::new(),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    async fn recv(&self) -> Option<T> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                if self.closed.load(Ordering::Acquire) {
+                    return None;
+                }
+                let mut items = self
+                    .items
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(item) = items.pop_front() {
+                    return Some(item);
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+struct OrderedDelivery<T> {
+    queue: Option<Arc<OrderedDeliveryQueue<T>>>,
+}
+
+impl<T: Send + 'static> OrderedDelivery<T> {
+    fn new() -> Self {
+        Self { queue: None }
+    }
+
+    /// Queue `event`, starting the delivering task on first use with
+    /// `deliver`, which runs on the connection's runtime. When full, evicts
+    /// the oldest item matching `droppable` so trailing button releases or
+    /// final monitor layouts are preserved.
+    fn send<F, Fut, D>(&mut self, event: T, droppable: D, deliver: F)
+    where
+        F: FnOnce(Arc<OrderedDeliveryQueue<T>>) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+        D: Fn(&T) -> bool,
+    {
+        let queue = self.queue.get_or_insert_with(|| {
+            let queue = Arc::new(OrderedDeliveryQueue::new());
+            tokio::spawn(deliver(Arc::clone(&queue)));
+            queue
+        });
+        let mut items = queue
+            .items
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if items.len() >= ORDERED_DELIVERY_CAPACITY {
+            if let Some(index) = items.iter().position(&droppable) {
+                items.remove(index);
+            } else {
+                debug!("Dropping DVC event because ordered delivery queue is full of non-droppable events");
+                return;
+            }
+        }
+        items.push_back(event);
+        drop(items);
+        queue.notify.notify_one();
+    }
+
+    fn close(&mut self) {
+        if let Some(queue) = self.queue.take() {
+            queue.closed.store(true, Ordering::Release);
+            queue
+                .items
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            queue.notify.notify_waiters();
+        }
+    }
+}
+
+impl<T> Drop for OrderedDelivery<T> {
+    fn drop(&mut self) {
+        if let Some(queue) = self.queue.take() {
+            queue.closed.store(true, Ordering::Release);
+            queue
+                .items
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            queue.notify.notify_waiters();
+        }
+    }
+}
+
 struct AInputHandler {
     handler: Arc<Mutex<Box<dyn RdpServerInputHandler>>>,
+    events: OrderedDelivery<crate::handler::MouseEvent>,
 }
 
 impl_as_any!(AInputHandler);
@@ -320,7 +434,9 @@ impl dvc::DvcProcessor for AInputHandler {
         Ok(vec![Box::new(pdu)])
     }
 
-    fn close(&mut self, _channel_id: u32) {}
+    fn close(&mut self, _channel_id: u32) {
+        self.events.close();
+    }
 
     fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<dvc::DvcMessage>> {
         use ironrdp_ainput::ClientPdu;
@@ -328,9 +444,21 @@ impl dvc::DvcProcessor for AInputHandler {
         match decode(payload).map_err(|e| decode_err!(e))? {
             ClientPdu::Mouse(pdu) => {
                 let handler = Arc::clone(&self.handler);
-                task::spawn_blocking(move || {
-                    handler.blocking_lock().mouse(pdu.into());
-                });
+                self.events.send(
+                    pdu.into(),
+                    |event| {
+                        matches!(
+                            event,
+                            crate::handler::MouseEvent::Move { .. }
+                                | crate::handler::MouseEvent::RelMove { .. }
+                        )
+                    },
+                    move |queue| async move {
+                        while let Some(event) = queue.recv().await {
+                            handler.lock().await.mouse(event);
+                        }
+                    },
+                );
             }
         }
 
@@ -342,18 +470,33 @@ impl dvc::DvcServerProcessor for AInputHandler {}
 
 struct DisplayControlBackend {
     display: Arc<Mutex<Box<dyn RdpServerDisplay>>>,
+    layouts: std::sync::Mutex<OrderedDelivery<DisplayControlMonitorLayout>>,
 }
 
 impl DisplayControlBackend {
     fn new(display: Arc<Mutex<Box<dyn RdpServerDisplay>>>) -> Self {
-        Self { display }
+        Self {
+            display,
+            layouts: std::sync::Mutex::new(OrderedDelivery::new()),
+        }
     }
 }
 
 impl DisplayControlHandler for DisplayControlBackend {
     fn monitor_layout(&self, layout: DisplayControlMonitorLayout) {
         let display = Arc::clone(&self.display);
-        task::spawn_blocking(move || display.blocking_lock().request_layout(layout));
+        self.layouts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .send(
+                layout,
+                |_| true,
+                move |queue| async move {
+                    while let Some(layout) = queue.recv().await {
+                        display.lock().await.request_layout(layout);
+                    }
+                },
+            );
     }
 }
 
@@ -379,6 +522,14 @@ impl dvc::DvcProcessor for DisplayControlChannel {
             .into();
 
         Ok(vec![Box::new(pdu)])
+    }
+
+    fn close(&mut self, _channel_id: u32) {
+        self.backend
+            .layouts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .close();
     }
 
     fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<dvc::DvcMessage>> {
@@ -756,6 +907,7 @@ impl RdpServer {
         let dvc = dvc::DrdynvcServer::new()
             .with_dynamic_channel(AInputHandler {
                 handler: Arc::clone(&self.handler),
+                events: OrderedDelivery::new(),
             })
             .with_dynamic_channel(DisplayControlChannel {
                 backend: dcs_backend,
