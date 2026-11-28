@@ -2079,6 +2079,12 @@ fn deliver_mouse_with_position(
     handler.mouse(mouse.into());
 }
 
+/// Composer patch: the most PDUs the acceptor reads before it has a result.
+/// The acceptor keeps every input PDU a client sends during finalization,
+/// before the credential validator has run; a connection that sends more
+/// than a real client's handful is ended rather than buffered.
+const MAX_ACCEPTOR_STEPS: usize = 256;
+
 async fn accept_finalize_reporting<S>(
     mut framed: Framed<S>,
     acceptor: &mut Acceptor,
@@ -2090,6 +2096,7 @@ where
 
     let mut buf = ironrdp_core::WriteBuf::new();
     let mut reported = "";
+    let mut steps = 0usize;
     loop {
         let state = acceptor.state().name();
         if state != reported {
@@ -2098,6 +2105,12 @@ where
         }
         if let Some(result) = acceptor.get_result() {
             return Ok((framed, result));
+        }
+        steps += 1;
+        if steps > MAX_ACCEPTOR_STEPS {
+            return Err(ironrdp_connector::general_err!(
+                "the client sent more PDUs than a connection takes to finish"
+            ));
         }
         ironrdp_async::single_sequence_step(&mut framed, acceptor, &mut buf).await?;
     }
