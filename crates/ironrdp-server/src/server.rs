@@ -1545,10 +1545,15 @@ impl RdpServer {
                 }
 
                 FastPathInputEvent::MouseEvent(mouse) => {
-                    handler.mouse(mouse.into());
+                    // Composer patch: as in `handle_input_event`.
+                    deliver_mouse_with_position(&mut **handler, mouse);
                 }
 
                 FastPathInputEvent::MouseEventEx(mouse) => {
+                    handler.mouse(crate::handler::MouseEvent::Move {
+                        x: mouse.x_position,
+                        y: mouse.y_position,
+                    });
                     handler.mouse(mouse.into());
                 }
 
@@ -1705,10 +1710,15 @@ impl RdpServer {
                 }
 
                 ironrdp_pdu::input::InputEvent::Mouse(mouse) => {
-                    handler.mouse(mouse.into());
+                    deliver_mouse_with_position(&mut **handler, mouse);
                 }
 
                 ironrdp_pdu::input::InputEvent::MouseX(mouse) => {
+                    // Composer patch: same as above for the extended buttons.
+                    handler.mouse(crate::handler::MouseEvent::Move {
+                        x: mouse.x_position,
+                        y: mouse.y_position,
+                    });
                     handler.mouse(mouse.into());
                 }
 
@@ -1761,6 +1771,28 @@ impl RdpServer {
         debug!(?creds, "Changing credentials");
         self.creds = creds
     }
+}
+
+/// Composer patch: a button PDU carries the pointer position
+/// (MS-RDPBCGR 2.2.8.1.1.3.1.1.3) and clients send the press before any
+/// pending motion, so deliver that position first. Slow-path and fast-path
+/// input both come through here.
+fn deliver_mouse_with_position(
+    handler: &mut dyn RdpServerInputHandler,
+    mouse: ironrdp_pdu::input::MousePdu,
+) {
+    let button_flags = ironrdp_pdu::input::mouse::PointerFlags::LEFT_BUTTON
+        | ironrdp_pdu::input::mouse::PointerFlags::RIGHT_BUTTON
+        | ironrdp_pdu::input::mouse::PointerFlags::MIDDLE_BUTTON_OR_WHEEL;
+    if mouse.flags.intersects(button_flags)
+        && !mouse.flags.contains(ironrdp_pdu::input::mouse::PointerFlags::VERTICAL_WHEEL)
+    {
+        handler.mouse(crate::handler::MouseEvent::Move {
+            x: mouse.x_position,
+            y: mouse.y_position,
+        });
+    }
+    handler.mouse(mouse.into());
 }
 
 /// Encode a server-initiated Auto-Detect Request PDU for the MCS message channel.
