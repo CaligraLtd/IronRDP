@@ -470,6 +470,11 @@ pub struct RdpServer {
     /// it.
     first_client_pdu: SharedFirstPdu,
 
+    /// Local addition, see PATCHES.md: why this connection's login was
+    /// denied. Set where the denial is sent, and returned as the
+    /// connection's error once the stream has been shut down.
+    login_denied: Option<&'static str>,
+
     /// Latest NetworkAutoDetect round-trip time in milliseconds, or `u32::MAX`
     /// until the first measurement (and while auto-detect is disabled). Updated
     /// on each RTT Measure Response when auto-detect is enabled (see
@@ -558,6 +563,7 @@ impl RdpServer {
             connection_handler,
             display_suppressed: display_suppressed.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
             first_client_pdu: SharedFirstPdu::default(),
+            login_denied: None,
             autodetect_rtt: {
                 // Reset to the sentinel: an injected handle must not expose a stale value before the first measurement.
                 let handle = autodetect_rtt.unwrap_or_else(|| Arc::new(AtomicU32::new(u32::MAX)));
@@ -816,6 +822,7 @@ impl RdpServer {
         // `set_display_suppressed_handle()`.
         self.display_suppressed.store(false, Ordering::Relaxed);
         self.first_client_pdu = SharedFirstPdu::default();
+        self.login_denied = None;
 
         let framed = TokioFramed::new(stream);
 
@@ -909,6 +916,12 @@ impl RdpServer {
         let (mut inner, _) = framed.into_inner();
         if let Err(e) = inner.shutdown().await {
             debug!(?e, "{} shutdown error", shutdown_label);
+        }
+
+        // The denial has been written and the stream closed behind it, so
+        // the client has read why before it sees the connection end.
+        if let Some(reason) = self.login_denied.take() {
+            bail!(reason);
         }
 
         Ok(())
@@ -1380,15 +1393,20 @@ impl RdpServer {
                     Ok(CredentialDecision::Accept) => {
                         debug!("Credential validation accepted");
                     }
+                    // Local change, see PATCHES.md: end the connection
+                    // through the ordinary disconnect, which shuts the
+                    // stream down, where upstream bails out and drops it.
                     Ok(CredentialDecision::Reject) => {
                         warn!("Credential validation rejected");
                         send_access_denied(result.io_channel_id, result.user_channel_id, writer).await?;
-                        bail!("credential validation rejected");
+                        self.login_denied = Some("credential validation rejected");
+                        return Ok(RunState::Disconnect);
                     }
                     Err(e) => {
                         error!(error = %e, "Credential validator backend error");
                         send_access_denied(result.io_channel_id, result.user_channel_id, writer).await?;
-                        bail!("credential validation backend error");
+                        self.login_denied = Some("credential validation backend error");
+                        return Ok(RunState::Disconnect);
                     }
                 }
             } else {
@@ -1913,7 +1931,20 @@ async fn send_access_denied(
     let info = ServerSetErrorInfoPdu(ErrorInfo::ProtocolIndependentCode(
         ProtocolIndependentCode::ServerDeniedConnection,
     ));
-    let user_data = encode_vec(&info)?.into();
+    // Local change, see PATCHES.md: a Set Error Info PDU is a Share Data
+    // PDU. Upstream sends its four bytes with no Share Control and Share
+    // Data header, which a client cannot parse.
+    let pdu = rdp::headers::ShareControlHeader {
+        share_id: 0,
+        pdu_source: io_channel_id,
+        share_control_pdu: ShareControlPdu::Data(rdp::headers::ShareDataHeader {
+            share_data_pdu: rdp::headers::ShareDataPdu::ServerSetErrorInfo(info),
+            stream_priority: rdp::headers::StreamPriority::Low,
+            compression_flags: rdp::headers::CompressionFlags::empty(),
+            compression_type: rdp::client_info::CompressionType::K8,
+        }),
+    };
+    let user_data = encode_vec(&pdu)?.into();
     let pdu = SendDataIndication {
         initiator_id: user_channel_id,
         channel_id: io_channel_id,
