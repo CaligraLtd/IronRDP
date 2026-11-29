@@ -671,6 +671,14 @@ impl RdpServerDisplay for BoundDisplaySlot {
         }
     }
 
+    async fn max_monitor_size(&mut self) -> (u32, u32) {
+        if let Some(mut lease) = BoundDisplayLease::take(&self.bound) {
+            lease.display_mut().max_monitor_size().await
+        } else {
+            self.default.max_monitor_size().await
+        }
+    }
+
     async fn updates(&mut self, ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
         if let Some(mut lease) = BoundDisplayLease::take(&self.bound) {
             lease.display_mut().updates(ctx).await
@@ -1110,8 +1118,9 @@ impl dvc::DvcProcessor for AInputHandler {
 
 impl dvc::DvcServerProcessor for AInputHandler {}
 
-/// The Display Control capabilities advertised for a display that honors `monitor_count` monitors.
-fn display_control_capabilities(monitor_count: u32) -> DisplayControlCapabilities {
+/// The Display Control capabilities advertised for a display that honors `monitor_count` monitors of at most
+/// `max_monitor_size`.
+fn display_control_capabilities(monitor_count: u32, max_monitor_size: (u32, u32)) -> DisplayControlCapabilities {
     // `DisplayControlCapabilities::new` only rejects `monitor_count > 1024`; 0 passes its
     // validation (0 * 3840 * 2400 does not overflow) but would advertise a server that
     // supports no monitors, so it is folded into the same out-of-range fallback below.
@@ -1121,10 +1130,22 @@ fn display_control_capabilities(monitor_count: u32) -> DisplayControlCapabilitie
     } else {
         monitor_count
     };
-    DisplayControlCapabilities::new(monitor_count, 3840, 2400).unwrap_or_else(|error| {
-        warn!(monitor_count, %error, "RdpServerDisplay::monitor_count() out of range, falling back to 1");
-        DisplayControlCapabilities::single_monitor()
-    })
+    let (width, height) = max_monitor_size;
+    DisplayControlCapabilities::new(monitor_count, width, height)
+        .or_else(|error| {
+            warn!(
+                monitor_count,
+                width,
+                height,
+                %error,
+                "RdpServerDisplay::max_monitor_size() out of range, falling back to 3840x2400"
+            );
+            DisplayControlCapabilities::new(monitor_count, 3840, 2400)
+        })
+        .unwrap_or_else(|error| {
+            warn!(monitor_count, %error, "RdpServerDisplay::monitor_count() out of range, falling back to 1");
+            DisplayControlCapabilities::single_monitor()
+        })
 }
 
 #[cfg(feature = "usb")]
@@ -4237,13 +4258,16 @@ impl RdpServer {
         let display_control_monitors = {
             let mut display = self.display.lock().await;
             if display.offers_display_control().await {
-                Some(display.monitor_count().await)
+                Some((display.monitor_count().await, display.max_monitor_size().await))
             } else {
                 None
             }
         };
-        let dvc = if let Some(monitor_count) = display_control_monitors {
-            dvc.with_dynamic_channel(DisplayControlServer::new(display_control_capabilities(monitor_count)))
+        let dvc = if let Some((monitor_count, max_monitor_size)) = display_control_monitors {
+            dvc.with_dynamic_channel(DisplayControlServer::new(display_control_capabilities(
+                monitor_count,
+                max_monitor_size,
+            )))
         } else {
             dvc
         };
@@ -9066,10 +9090,27 @@ mod tests {
     fn display_control_advertises_the_display_monitor_count() {
         for monitor_count in [1, 1024] {
             assert_eq!(
-                display_control_capabilities(monitor_count).max_num_monitors(),
+                display_control_capabilities(monitor_count, (3840, 2400)).max_num_monitors(),
                 monitor_count
             );
         }
+    }
+
+    // oracle: spec MS-RDPEDISP §2.2.2.1, MaxMonitorAreaFactorA and B bound the area of one monitor.
+    #[test]
+    fn display_control_advertises_the_display_max_monitor_size() {
+        let capabilities = display_control_capabilities(2, (5120, 2880));
+        assert_eq!(capabilities.max_num_monitors(), 2);
+        assert_eq!(capabilities.max_monitor_area(), 2 * 5120 * 2880);
+    }
+
+    // oracle: mutant dropping to a single monitor when only the size is out of range.
+    #[test]
+    fn display_control_falls_back_to_the_default_size() {
+        assert_eq!(
+            display_control_capabilities(2, (u32::MAX, u32::MAX)),
+            display_control_capabilities(2, (3840, 2400))
+        );
     }
 
     // oracle: mutant advertising no monitors, or a count DisplayControlCapabilities::new rejects.
@@ -9077,7 +9118,7 @@ mod tests {
     fn display_control_falls_back_to_a_single_monitor() {
         for monitor_count in [0, 1025] {
             assert_eq!(
-                display_control_capabilities(monitor_count),
+                display_control_capabilities(monitor_count, (3840, 2400)),
                 DisplayControlCapabilities::single_monitor()
             );
         }

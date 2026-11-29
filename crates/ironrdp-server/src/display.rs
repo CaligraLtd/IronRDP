@@ -456,6 +456,17 @@ pub trait RdpServerDisplay: Send {
     async fn offers_display_control(&mut self) -> bool {
         true
     }
+
+    /// The largest monitor a client may ask for in a `request_layout()` call,
+    /// as the two area factors of MS-RDPEDISP 2.2.2.1 (`MaxMonitorAreaFactorA`
+    /// and `MaxMonitorAreaFactorB`).
+    ///
+    /// Called once, with [`Self::monitor_count`], before the Display Control
+    /// Virtual Channel opens. A client that honors the advertised area never
+    /// asks for a larger monitor. Defaults to 3840x2400.
+    async fn max_monitor_size(&mut self) -> (u32, u32) {
+        (3840, 2400)
+    }
 }
 
 #[cfg(test)]
