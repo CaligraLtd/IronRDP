@@ -6120,6 +6120,74 @@ async fn connection_info_reports_the_client_scale_factors() {
     );
 }
 
+/// Records the `ConnectionInfo` that `on_connection_info` reports.
+struct ConnectionInfoRecorder(Arc<StdMutex<Option<server::ConnectionInfo>>>);
+
+impl server::ConnectionHandler for ConnectionInfoRecorder {
+    fn on_connection_info(&mut self, info: &server::ConnectionInfo) {
+        *self.0.lock().unwrap() = Some(info.clone());
+    }
+}
+
+/// Connect a real client whose configuration `configure` adjusts and return the
+/// `ConnectionInfo` that `on_connection_info` received.
+async fn connection_info_reported_for(configure: fn(&mut connector::Config)) -> server::ConnectionInfo {
+    let seen = Arc::new(StdMutex::new(None));
+    let (mut server, _display_tx) = handler_server(
+        Box::new(ConnectionInfoRecorder(Arc::clone(&seen))),
+        server::ConnectionPolicy::Queue,
+    );
+    let ev = server.event_sender().clone();
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.run().await;
+            });
+
+            let server_addr = local_addr_of(&ev).await;
+            let (client, _) = connect_client(server_addr, |client_addr| {
+                let mut config = default_client_config();
+                configure(&mut config);
+                connector::ClientConnector::new(config, client_addr)
+            })
+            .await;
+
+            assert!(
+                poll_until(|| seen.lock().unwrap().is_some()).await,
+                "on_connection_info never fired"
+            );
+            drop(client);
+            server_task.abort();
+            seen.lock().unwrap().clone().expect("checked above")
+        })
+        .await
+}
+
+// oracle: spec MS-RDPBCGR §2.2.1.3.2 (earlyCapabilityFlags RNS_UD_CS_SUPPORT_DYN_VC_GFX_PROTOCOL)
+#[tokio::test]
+async fn connection_info_reports_the_client_early_capability_flags() {
+    let info = Box::pin(connection_info_reported_for(|config| {
+        config.support_dyn_vc_gfx_protocol = true;
+    }))
+    .await;
+    assert!(
+        info.client_early_capability_flags
+            .contains(gcc::ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL)
+    );
+
+    let info = Box::pin(connection_info_reported_for(|config| {
+        config.support_dyn_vc_gfx_protocol = false;
+    }))
+    .await;
+    assert!(
+        !info
+            .client_early_capability_flags
+            .contains(gcc::ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL)
+    );
+}
+
 // oracle: reference crates/ironrdp-server/src/server.rs ConnectionInfo::new docs (fields the constructor leaves unset can be set on the result)
 #[test]
 fn connection_info_scale_factors_can_be_set_downstream() {

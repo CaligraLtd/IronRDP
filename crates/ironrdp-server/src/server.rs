@@ -274,6 +274,9 @@ pub struct ConnectionInfo {
     /// The server itself doesn't start the rdpsnd channel when they ask for no audio redirection; the rest, such as
     /// whether to offer a microphone, is the embedder's to act on.
     pub client_info_flags: rdp::client_info::ClientInfoFlags,
+    /// See [`ironrdp_acceptor::AcceptorResult::client_early_capability_flags`]. `SUPPORT_DYN_VC_GFX_PROTOCOL` is the
+    /// only place a client states that it will open the graphics pipeline, before it opens the channel.
+    pub client_early_capability_flags: ironrdp_pdu::gcc::ClientEarlyCapabilityFlags,
     /// The peer address supplied by [`IncomingConnection::peer`] is passed to connection hooks.
     /// It is also exposed through [`ConnectionHandler::on_accept`] and [`ConnectionHandler::on_disconnected`].
     /// Under [`ConnectionPolicy::Preempt`], `on_accept` runs for newcomers while a session is live.
@@ -309,6 +312,7 @@ impl ConnectionInfo {
             redirected_session_id: None,
             password_cookie: None,
             client_info_flags: rdp::client_info::ClientInfoFlags::empty(),
+            client_early_capability_flags: ironrdp_pdu::gcc::ClientEarlyCapabilityFlags::empty(),
             peer_addr: None,
         }
     }
@@ -6605,6 +6609,7 @@ impl RdpServer {
                         .map(|cluster| cluster.redirected_session_id),
                     password_cookie: result.password_cookie.clone(),
                     client_info_flags: result.client_info_flags,
+                    client_early_capability_flags: result.client_early_capability_flags,
                     peer_addr: self.connection_peer_addr,
                 });
             });
