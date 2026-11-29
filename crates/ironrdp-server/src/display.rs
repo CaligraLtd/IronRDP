@@ -397,6 +397,13 @@ pub trait RdpServerDisplay: Send {
     /// This method should return the current size of the display.
     async fn size(&mut self) -> DesktopSize;
 
+    /// `osMajorType` from the client's General Capability Set (MS-RDPBCGR 2.2.7.1.1).
+    ///
+    /// Called before [`Self::request_initial_size`] on every capability exchange.
+    fn client_platform(&mut self, platform: ironrdp_pdu::rdp::capability_sets::MajorPlatformType) {
+        debug!(?platform, "Client platform");
+    }
+
     /// Request an initial size for the display.
     ///
     /// This method should return the negotiated display size.

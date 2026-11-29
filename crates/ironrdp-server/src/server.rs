@@ -651,6 +651,14 @@ impl RdpServerDisplay for BoundDisplaySlot {
         }
     }
 
+    fn client_platform(&mut self, platform: rdp::capability_sets::MajorPlatformType) {
+        if let Some(mut lease) = BoundDisplayLease::take(&self.bound) {
+            lease.display_mut().client_platform(platform);
+        } else {
+            self.default.client_platform(platform);
+        }
+    }
+
     async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
         if let Some(mut lease) = BoundDisplayLease::take(&self.bound) {
             lease.display_mut().request_initial_size(client_size).await
@@ -6715,6 +6723,15 @@ impl RdpServer {
         // base Color/New Pointer Update limit with no large-pointer flags set).
         let mut large_pointer_flags = LargePointerSupportFlags::empty();
         let max_request_size = client_max_request_size(self.opts.max_request_size, &result.capabilities);
+        // The display learns the client's platform before its size, whatever order the client lists its capability
+        // sets in.
+        let platform = result.capabilities.iter().find_map(|c| match c {
+            CapabilitySet::General(general) => Some(general.major_platform_type),
+            _ => None,
+        });
+        if let Some(platform) = platform {
+            self.display.lock().await.client_platform(platform);
+        }
         for c in result.capabilities {
             match c {
                 CapabilitySet::General(c) => {
