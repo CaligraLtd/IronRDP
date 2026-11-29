@@ -24,6 +24,7 @@ mod rdpeai;
 mod rdpei;
 mod server;
 mod sound;
+mod stage;
 #[cfg(feature = "usb")]
 mod urbdrc;
 
@@ -79,6 +80,7 @@ pub use server::{
     pick_remotefx_codec,
 };
 pub use sound::{RdpsndServerHandler, RdpsndServerMessage, SoundServerFactory};
+pub use stage::set_connection_stage_hook;
 #[cfg(feature = "usb")]
 pub use urbdrc::{
     CompletionFut, DeviceFactory, PendingHandle, PendingRequest, RdpUsbDeviceAnnounceInfo, UsbDeviceAnnounce,

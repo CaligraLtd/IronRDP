@@ -2061,9 +2061,11 @@ struct ServerCredentialsHandler {
 #[async_trait::async_trait(?Send)]
 impl ConnectionSetupHandler for ServerCredentialsHandler {
     async fn handle_credentials(&mut self, credentials: Option<ReceivedCredentials>) -> Result<(), ConnectorError> {
-        let authenticated = resolve_authenticated_credentials(self.validator.clone(), credentials.as_ref())
-            .await
-            .map_err(|error| ConnectorError::custom("credential validation failed", error))?;
+        crate::stage::report("credentials received");
+        let authenticated = resolve_authenticated_credentials(self.validator.clone(), credentials.as_ref()).await;
+        crate::stage::report("credentials checked");
+        let authenticated =
+            authenticated.map_err(|error| ConnectorError::custom("credential validation failed", error))?;
         if self.validator.is_some() && authenticated.is_none() {
             return Err(ConnectorError::general("no credentials available for validation"));
         }
@@ -2191,6 +2193,7 @@ impl PendingConnection {
         let res = ironrdp_acceptor::accept_begin(framed, &mut acceptor)
             .await
             .map_err_kind("accept_begin failed", ServerErrorKind::Connector)?;
+        crate::stage::report("x224 negotiated");
 
         match res {
             // The only thing that varies between the two modes is who performs
@@ -2214,6 +2217,7 @@ impl PendingConnection {
                             return Ok(None);
                         }
                     };
+                    crate::stage::report("tls handshake done");
                     let mut framed = TokioFramed::new(accept);
                     complete_security_upgrade(security, &mut framed, &mut acceptor, &mut credentials_handler).await?;
                     Ok(Some(NegotiatedConnection {
@@ -6140,10 +6144,11 @@ impl RdpServer {
                 ServerEvent::Egfx(msg) => match msg {
                     EgfxServerMessage::SendMessages { messages } => {
                         let outputs = conn.encode_egfx_messages(&pdu_context(), messages)?;
-                        if self
+                        let disconnect = self
                             .execute_connection_outputs(conn, writer, udp_transport, outputs)
-                            .await?
-                        {
+                            .await?;
+                        crate::stage::report("egfx messages written");
+                        if disconnect {
                             *events = pending.collect();
                             return Ok(RunState::Disconnect);
                         }
@@ -6265,6 +6270,7 @@ impl RdpServer {
     {
         let mut writer = QueuedWriter::new(queue);
         debug!("Starting client loop");
+        crate::stage::report("client loop started");
         let heartbeat = if conn.client_supports_heartbeat {
             self.heartbeat
         } else {
@@ -7076,6 +7082,7 @@ impl RdpServer {
                 }
             };
 
+            crate::stage::report("Connected");
             let (mut reader, mut writer) = split_tokio_framed(new_framed);
 
             let state = self
