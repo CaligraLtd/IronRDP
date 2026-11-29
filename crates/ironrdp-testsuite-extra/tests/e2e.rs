@@ -7453,6 +7453,139 @@ async fn a_refused_tls_logon_is_not_logged_as_an_error() {
     assert_not_logged_as_an_error(&log);
 }
 
+/// A client that does not set `RNS_UD_CS_SUPPORT_ERRINFO_PDU`, as FreeRDP does not, gets no Set Error Info PDU when
+/// the server refuses its logon. The server ends the connection with a provider-initiated MCS Disconnect Provider
+/// Ultimatum and closes the TLS session, which tells the client that the server ended it on purpose. FreeRDP takes a
+/// connection that ends without either for a network failure and reconnects.
+// oracle: spec MS-RDPBCGR §3.3.5.7.1, §3.1.5.1.1
+// oracle: mutant dropping the stream without the ultimatum and the shutdown after a refused logon
+#[tokio::test]
+async fn a_refused_tls_logon_ends_with_the_ultimatum_and_close_notify() {
+    let acceptor = test_tls_identity()
+        .make_acceptor()
+        .expect("failed to build TLS acceptor");
+    let (_display_tx, display_rx) = mpsc::unbounded_channel();
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_tls(acceptor)
+        .with_input_handler(TestInputHandler)
+        .with_display_handler(TestDisplay {
+            rx: Arc::new(Mutex::new(display_rx)),
+            offers_display_control: false,
+        })
+        .build();
+    server.set_credentials(Some(server::Credentials {
+        username: HYBRID_USER.into(),
+        password: HYBRID_PASSWORD.into(),
+        domain: None,
+    }));
+    let ev = server.event_sender().clone();
+
+    let local = tokio::task::LocalSet::new();
+    let (opted_out, refused, received, end) = Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move {
+            let _ = server.run().await;
+        });
+        let server_addr = local_addr_of(&ev).await;
+        let config = connector::Config {
+            enable_credssp: false,
+            ..wrong_password_client_config()
+        };
+        let client = Box::pin(UpgradedClient::connect(server_addr, |client_addr| {
+            connector::ClientConnector::new(config, client_addr)
+        }))
+        .await;
+
+        let opted_out = Arc::new(AtomicBool::new(false));
+        let received = Arc::new(StdMutex::new(Vec::new()));
+        let mut framed = ironrdp_tokio::TokioFramed::new(ErrorInfoOptOut {
+            inner: ReadRecorder {
+                inner: client.stream,
+                received: Arc::clone(&received),
+            },
+            enabled: true,
+            opted_out: Arc::clone(&opted_out),
+        });
+        let refused = Box::pin(ironrdp_async::connect_finalize(
+            client.upgraded,
+            client.connector,
+            &mut framed,
+            &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+            "localhost".into(),
+            client.server_public_key,
+            None,
+        ))
+        .await
+        .is_err();
+
+        // The client reads on to the end of the stream: `Ok(0)` once the server has closed the TLS session.
+        let (mut stream, _) = framed.into_inner();
+        let end = tokio::time::timeout(Duration::from_secs(5), async {
+            use tokio::io::AsyncReadExt as _;
+
+            let mut buf = [0u8; 1024];
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) => return Ok(0),
+                    Ok(_) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        })
+        .await;
+
+        server_task.abort();
+        let received = received.lock().unwrap().clone();
+        (opted_out.load(Ordering::Relaxed), refused, received, end)
+    }))
+    .await;
+
+    assert!(opted_out, "the client's RNS_UD_CS_SUPPORT_ERRINFO_PDU was not cleared");
+    assert!(refused, "the logon is refused");
+    let ultimatum = encode_vec(&X224(pdu::mcs::DisconnectProviderUltimatum::from_reason(
+        pdu::mcs::DisconnectReason::ProviderInitiated,
+    )))
+    .expect("encode the ultimatum");
+    assert!(
+        received.windows(ultimatum.len()).any(|window| window == ultimatum),
+        "no provider-initiated Disconnect Provider Ultimatum in the {} bytes the client received",
+        received.len()
+    );
+    assert!(matches!(end, Ok(Ok(0))), "{end:?}");
+}
+
+/// Keeps a copy of every byte read through it.
+struct ReadRecorder<S> {
+    inner: S,
+    received: Arc<StdMutex<Vec<u8>>>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ReadRecorder<S> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = polled {
+            this.received.lock().unwrap().extend_from_slice(&buf.filled()[before..]);
+        }
+        polled
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ReadRecorder<S> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 // oracle: regression #2392
 #[tokio::test]
 async fn a_security_protocol_mismatch_is_not_logged_as_an_error() {

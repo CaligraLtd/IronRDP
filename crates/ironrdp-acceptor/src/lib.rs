@@ -249,8 +249,31 @@ pub async fn accept_finalize_with_handlers<S, H, M>(
     mut framed: Framed<S>,
     acceptor: &mut Acceptor,
     credentials_handler: &mut H,
-    mut multitransport_handler: M,
+    multitransport_handler: M,
 ) -> ConnectorResult<(Framed<S>, AcceptorResult)>
+where
+    S: FramedRead + FramedWrite,
+    H: ConnectionSetupHandler,
+    M: AsyncFnMut(ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu, bool),
+{
+    let result = accept_finalize_borrowed(&mut framed, acceptor, credentials_handler, multitransport_handler).await?;
+    Ok((framed, result))
+}
+
+/// [`accept_finalize_with_handlers`] on a borrowed stream, which the caller keeps when the sequence fails.
+///
+/// A failed credential check writes the Set Error Info PDU that tells the client why, and the caller can then shut
+/// the stream down behind it.
+///
+/// # Panics
+///
+/// Panics if [`Acceptor::multitransport_soft_sync_negotiated`] returns `None` for an existing multitransport request.
+pub async fn accept_finalize_borrowed<S, H, M>(
+    framed: &mut Framed<S>,
+    acceptor: &mut Acceptor,
+    credentials_handler: &mut H,
+    mut multitransport_handler: M,
+) -> ConnectorResult<AcceptorResult>
 where
     S: FramedRead + FramedWrite,
     H: ConnectionSetupHandler,
@@ -273,10 +296,10 @@ where
 
     loop {
         if let Some(result) = acceptor.get_result() {
-            return Ok((framed, result));
+            return Ok(result);
         }
 
-        acceptor_step(&mut framed, acceptor, &mut buf).await?;
+        acceptor_step(framed, acceptor, &mut buf).await?;
         if !client_info_notified && let Some(flags) = acceptor.client_info_flags() {
             credentials_handler.handle_client_info(flags).await?;
             credentials_handler
@@ -301,7 +324,7 @@ where
                 buf.clear();
                 let written = acceptor.encode_access_denied(&mut buf)?;
                 if written != 0 {
-                    send_rejection(&mut framed, &buf[..written]).await;
+                    send_rejection(framed, &buf[..written]).await;
                 }
                 return Err(error);
             }
@@ -317,7 +340,7 @@ where
             buf.clear();
             let written = acceptor.encode_access_denied(&mut buf)?;
             if written != 0 {
-                send_rejection(&mut framed, &buf[..written]).await;
+                send_rejection(framed, &buf[..written]).await;
             }
             return Err(error);
         }

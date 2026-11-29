@@ -7067,8 +7067,8 @@ impl RdpServer {
             // called, see `PendingConnection::new`), so the handler below
             // simply never runs and this is exactly `accept_finalize`'s own
             // behavior.
-            let finalize = ironrdp_acceptor::accept_finalize_with_handlers(
-                framed,
+            let finalize = ironrdp_acceptor::accept_finalize_borrowed(
+                &mut framed,
                 &mut acceptor,
                 self,
                 async |request, _soft_sync| {
@@ -7085,8 +7085,22 @@ impl RdpServer {
                     }));
                 },
             );
-            let (new_framed, result) = match tokio::time::timeout(FINALIZE_TIMEOUT, finalize).await {
-                Ok(res) => res.map_err_kind("failed to accept client during finalize", ServerErrorKind::Connector)?,
+            let result = match tokio::time::timeout(FINALIZE_TIMEOUT, finalize).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(error)) => {
+                    // A refused login has written the Set Error Info PDU that tells the client why, unless the
+                    // client did not set `RNS_UD_CS_SUPPORT_ERRINFO_PDU`, as FreeRDP does not. Once the client
+                    // has sent its Client Info, the MCS domain is up, and the ultimatum tells a client that gets
+                    // no reason that the server ended the connection. Dropped without a shutdown, the stream ends
+                    // with no TLS close_notify. FreeRDP takes either for a lost connection and reconnects.
+                    if acceptor.client_info_flags().is_some() {
+                        send_disconnect_ultimatum(&mut framed).await;
+                    }
+                    let (inner, _) = framed.into_inner();
+                    close_after_last_pdu(inner, self.error_close_timeout).await;
+                    return Err(error)
+                        .map_err_kind("failed to accept client during finalize", ServerErrorKind::Connector);
+                }
                 Err(_) => {
                     warn!(
                         timeout = ?FINALIZE_TIMEOUT,
@@ -7100,7 +7114,7 @@ impl RdpServer {
             };
 
             crate::stage::report("Connected");
-            let (mut reader, mut writer) = split_tokio_framed(new_framed);
+            let (mut reader, mut writer) = split_tokio_framed(framed);
 
             let state = self
                 .client_accepted(
